@@ -1,10 +1,8 @@
-import os
 import threading
 import logging
 from typing import Optional
-from supabase import create_client, Client
-from app.config import Config
-from app.supabase_service import get_backend_service_client
+from supabase import Client
+from app.supabase_service import SYSTEM_STATE_UUID, get_backend_service_client
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +23,7 @@ class SupabaseDbClient:
 
     def get_system_paused(self, fallback: bool = False) -> Optional[bool]:
         """
-        Thread-safe query to fetch the 'is_paused' boolean from system_state table (id=1).
+        Thread-safe query to fetch the 'is_paused' boolean from system_state table.
         """
         if not self.client:
             logger.warning("Supabase client uninitialized. get_system_paused returning fallback: %s", fallback)
@@ -35,7 +33,7 @@ class SupabaseDbClient:
 
         with self._lock:
             try:
-                response = self.client.table("system_state").select("is_paused").eq("id", "00000000-0000-0000-0000-000000000001").execute()
+                response = self.client.table("system_state").select("is_paused").eq("id", SYSTEM_STATE_UUID).execute()
                 if response.data:
                     row = response.data[0]
                     return bool(row.get("is_paused", fallback))
@@ -46,7 +44,7 @@ class SupabaseDbClient:
                 logger.exception("Error executing get_system_paused query: %s", str(e))
             return fallback
 
-    def log_camera_drop(self, device_id: str, message: str) -> Optional[bool]:
+    def log_camera_drop(self, device_id: str, message: str = "") -> Optional[bool]:
         """
         Thread-safe insertion of a new log row into the camera_logs table when a camera drops.
         """
@@ -77,7 +75,7 @@ class SupabaseDbClient:
 
     def get_session_heartbeat(self) -> Optional[str]:
         """
-        Thread-safe query to fetch the 'last_active_at' timestamp from system_state table (id=1).
+        Thread-safe query to fetch the active session heartbeat timestamp from system_state table.
         """
         if not self.client:
             logger.warning("Supabase client uninitialized. get_session_heartbeat returning None")
@@ -87,7 +85,7 @@ class SupabaseDbClient:
 
         with self._lock:
             try:
-                response = self.client.table("system_state").select("*").eq("id", "00000000-0000-0000-0000-000000000001").execute()
+                response = self.client.table("system_state").select("*").eq("id", SYSTEM_STATE_UUID).execute()
                 if response.data:
                     row = response.data[0]
                     return row.get("last_active_at") or row.get("updated_at") or row.get("triggered_at")
