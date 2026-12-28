@@ -9,45 +9,52 @@ try:
 except ImportError:
     st = None
 
-def get_secret(section: str, key: str, default: str = "") -> str:
+def get_secret(section: str, key: str, default: str = "", required: bool = False) -> str:
     """
-    Retrieves secret from streamlit st.secrets (supporting nested [section] key structures)
-    or falls back to environment variables.
+    Retrieves secret from streamlit st.secrets (supporting nested [section] key structures
+    and flat keys, case-insensitively) or falls back to environment variables.
     """
+    flat_upper = f"{section.upper()}_{key.upper()}" if section else key.upper()
+    flat_lower = f"{section.lower()}_{key.lower()}" if section else key.lower()
+
     if st is not None:
-        try:
-            # 1. Try nested structure: st.secrets["section"]["key"]
-            if section in st.secrets and key in st.secrets[section]:
-                return st.secrets[section][key]
-        except Exception:
-            pass
+        # 1. Try nested structure: st.secrets[section][key] (case-insensitive section & key)
+        if section:
+            for sec_name in (section, section.lower(), section.upper()):
+                try:
+                    if sec_name in st.secrets:
+                        sec_block = st.secrets[sec_name]
+                        if hasattr(sec_block, "get") or isinstance(sec_block, dict):
+                            for candidate in (key, key.lower(), key.upper()):
+                                if candidate in sec_block:
+                                    return str(sec_block[candidate]).strip()
+                except Exception:
+                    pass
 
-        try:
-            # 2. Try flat uppercase: st.secrets["SECTION_KEY"]
-            flat_key_upper = f"{section.upper()}_{key.upper()}"
-            if flat_key_upper in st.secrets:
-                return st.secrets[flat_key_upper]
-        except Exception:
-            pass
+        # 2. Try flat prefixed keys: st.secrets["SECTION_KEY"] / st.secrets["section_key"]
+        for candidate in (flat_upper, flat_lower):
+            try:
+                if candidate in st.secrets:
+                    return str(st.secrets[candidate]).strip()
+            except Exception:
+                pass
 
-        try:
-            # 3. Try flat key or flat uppercase key: st.secrets["key"] or st.secrets["KEY"]
-            if key in st.secrets:
-                return st.secrets[key]
-            if key.upper() in st.secrets:
-                return st.secrets[key.upper()]
-        except Exception:
-            pass
+        # 3. Try direct flat keys: st.secrets[key] / st.secrets[KEY] / st.secrets[key.lower()]
+        for candidate in (key, key.upper(), key.lower()):
+            try:
+                if candidate in st.secrets:
+                    return str(st.secrets[candidate]).strip()
+            except Exception:
+                pass
 
     # 4. Fallback to environment variables
-    env_key = f"{section.upper()}_{key.upper()}"
-    val = os.getenv(env_key)
-    if val is not None:
-        return val
+    for env_name in (flat_upper, flat_lower, key.upper(), key.lower(), key):
+        val = os.getenv(env_name)
+        if val is not None:
+            return val.strip()
 
-    val_direct = os.getenv(key.upper())
-    if val_direct is not None:
-        return val_direct
+    if required:
+        raise KeyError(f"Configuration parameter '{key}' under section '{section}' could not be resolved.")
 
     return default
 
@@ -81,10 +88,15 @@ class Config:
     # Safety buffer delay in seconds (default: 180 seconds / 3 minutes)
     BUFFER_DELAY_SECONDS = int(get_secret("general", "buffer_delay_seconds", "180"))
 
+    # Aerator Computer Vision Settings
+    AERATOR_ROI = get_secret("aerator", "roi", "")
+    AERATOR_MOTION_THRESHOLD = float(get_secret("aerator", "motion_threshold", "1.5"))
+
     # Flask settings (no longer running server, but kept as boolean flag)
     DEBUG = get_secret("flask", "env", "") == "development"
 
     # Supabase Configuration
     SUPABASE_URL = get_secret("supabase", "url", "YOUR_SUPABASE_URL")
     SUPABASE_KEY = get_secret("supabase", "key", "YOUR_SUPABASE_SERVICE_ROLE_KEY")
+    SUPABASE_ANON_KEY = get_secret("supabase", "anon_key", "")
 
