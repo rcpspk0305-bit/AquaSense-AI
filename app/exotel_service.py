@@ -34,79 +34,30 @@ def get_last_call_timestamp(device_id: str) -> float:
 def fetch_exotel_credential(key: str, config: type = Config) -> str:
     """
     Adaptive credential scanner for Exotel settings.
-    Scans flat scopes, nested st.secrets["exotel"], environment variables, and Config class.
+    Delegates st.secrets / env lookup to app.config.get_secret, then falls back
+    to passed config attributes and legacy alias names.
     """
-    import streamlit as st
-    import os
+    from app.config import get_secret
+
+    resolved = get_secret("exotel", key, default="")
+    if resolved:
+        return resolved
 
     key_upper = key.upper()
-    key_lower = key.lower()
+    alias_map = {
+        "TO_PHONE": "FROM_NUMBER",
+        "VIRTUAL_NUMBER": "CALLER_ID",
+        "APP_ID": "APP_ID",
+    }
 
-    # 1. Check nested st.secrets["exotel"] block
-    try:
-        if "exotel" in st.secrets:
-            ex_block = st.secrets["exotel"]
-            if hasattr(ex_block, "get") or isinstance(ex_block, dict):
-                if key in ex_block:
-                    return str(ex_block[key]).strip()
-                if key_lower in ex_block:
-                    return str(ex_block[key_lower]).strip()
-                if key_upper in ex_block:
-                    return str(ex_block[key_upper]).strip()
-    except Exception:
-        pass
-
-    # 2. Check flat st.secrets root with prefix EXOTEL_
-    flat_exotel_upper = f"EXOTEL_{key_upper}"
-    flat_exotel_lower = f"exotel_{key_lower}"
-    try:
-        if flat_exotel_upper in st.secrets:
-            return str(st.secrets[flat_exotel_upper]).strip()
-        if flat_exotel_lower in st.secrets:
-            return str(st.secrets[flat_exotel_lower]).strip()
-    except Exception:
-        pass
-
-    # 3. Check flat st.secrets root directly
-    try:
-        if key_upper in st.secrets:
-            return str(st.secrets[key_upper]).strip()
-        if key_lower in st.secrets:
-            return str(st.secrets[key_lower]).strip()
-        if key in st.secrets:
-            return str(st.secrets[key]).strip()
-    except Exception:
-        pass
-
-    # 4. Check environment variables
-    env_val = (
-        os.getenv(flat_exotel_upper) or
-        os.getenv(flat_exotel_lower) or
-        os.getenv(key_upper) or
-        os.getenv(key_lower) or
-        os.getenv(key)
-    )
-    if env_val:
-        return env_val.strip()
-
-    # 5. Fallback to passed config attributes or Config class
     for cfg in (config, Config):
         if cfg is None:
             continue
-        # Check matching uppercase config attributes
-        cfg_upper = f"EXOTEL_{key_upper}"
-        if hasattr(cfg, cfg_upper):
-            return str(getattr(cfg, cfg_upper)).strip()
-        if hasattr(cfg, key_upper):
-            return str(getattr(cfg, key_upper)).strip()
-        
-        # Check special alias mappings
-        if key_upper == "TO_PHONE" and hasattr(cfg, "FROM_NUMBER"):
-            return str(getattr(cfg, "FROM_NUMBER")).strip()
-        if key_upper == "VIRTUAL_NUMBER" and hasattr(cfg, "CALLER_ID"):
-            return str(getattr(cfg, "CALLER_ID")).strip()
-        if key_upper == "APP_ID" and hasattr(cfg, "APP_ID"):
-            return str(getattr(cfg, "APP_ID")).strip()
+        for attr in (f"EXOTEL_{key_upper}", key_upper, alias_map.get(key_upper, "")):
+            if attr and hasattr(cfg, attr):
+                val = getattr(cfg, attr)
+                if val is not None:
+                    return str(val).strip()
 
     return ""
 
@@ -178,33 +129,25 @@ def trigger_exotel_call(device_id: str, config: type = Config, ignore_lockout: b
                     "lockout_seconds": lockout_window
                 }
 
+    # Abort before mutating lockout state, writing telemetry logs, or sending Telegram alerts if paused
+    if app_lifecycle.is_paused:
+        logger.warning("Abort alert sequence: application is paused before executing alert.")
+        return {"success": False, "reason": "paused_before_execution"}
+
     # Record timestamp for this call attempt
     with _lockout_lock:
         _last_call_timestamps[device_id] = now
 
-    # Append state log to Supabase 'camera_logs' table before executing notification sequences
-    try:
-        from app.supabase_service import log_camera_status, supabase_client
-        log_camera_status(
-            supabase_client,
-            device_id,
-            "online" if is_recovery else "offline",
-            True,
-            True
-        )
-    except Exception as e:
-        logger.exception("Failed to log state to Supabase: %s", str(e))
-
     # Send Telegram text notification IMMEDIATELY alongside Exotel phone call routine
     if is_recovery:
-        send_telegram_notification(
+        telegram_sent = send_telegram_notification(
             f"✅ <b>CAMERA RECOVERY ALERT!</b>\n"
             f"Camera <code>{device_id}</code> is back ONLINE!\n"
             f"📞 Triggering recovery confirmation voice call...",
             config=config
         )
     else:
-        send_telegram_notification(
+        telegram_sent = send_telegram_notification(
             f"🚨 <b>CAMERA OFFLINE ALERT!</b>\n"
             f"Camera <code>{device_id}</code> dropped offline!\n"
             f"📞 Triggering automated Exotel voice call now...",
@@ -232,25 +175,29 @@ def trigger_exotel_call(device_id: str, config: type = Config, ignore_lockout: b
         device_id, subdomain, api_sid, app_id
     )
 
+    exotel_ok = False
+    result: dict = {}
+
     try:
-        # ATOMIC EXECUTION VALIDATION
+        # ATOMIC EXECUTION VALIDATION right before outbound telephony request
         if app_lifecycle.is_paused:
             logger.warning("Abort alert sequence: application is paused right before invoking connection API.")
             return {"success": False, "reason": "paused_before_execution"}
-            
+
         response = requests.post(
             url,
             data=payload,
             auth=(api_key, api_token),
             timeout=10
         )
-        
+
         with _lockout_lock:
             _last_alert_time = time.time()
 
         if response.status_code in (200, 201):
+            exotel_ok = True
             logger.info("Exotel call triggered successfully for device '%s'. Response: %s", device_id, response.text)
-            return {
+            result = {
                 "success": True,
                 "status_code": response.status_code,
                 "data": response.json() if response.content else {}
@@ -260,7 +207,7 @@ def trigger_exotel_call(device_id: str, config: type = Config, ignore_lockout: b
                 "Exotel API request failed for device '%s'. Status Code: %d, Response: %s",
                 device_id, response.status_code, response.text
             )
-            return {
+            result = {
                 "success": False,
                 "status_code": response.status_code,
                 "error": response.text
@@ -269,8 +216,23 @@ def trigger_exotel_call(device_id: str, config: type = Config, ignore_lockout: b
         with _lockout_lock:
             _last_alert_time = time.time()
         logger.exception("Network exception encountered when triggering Exotel call for device '%s': %s", device_id, str(e))
-        return {
+        result = {
             "success": False,
             "error": str(e)
         }
+
+    # Record accurate alert telemetry in Supabase 'camera_logs'
+    try:
+        from app.supabase_service import _get_module_client, log_camera_status
+        log_camera_status(
+            _get_module_client(),
+            device_id,
+            "online" if is_recovery else "offline",
+            exotel_ok,
+            telegram_sent
+        )
+    except Exception as e:
+        logger.exception("Failed to log state to Supabase: %s", str(e))
+
+    return result
 

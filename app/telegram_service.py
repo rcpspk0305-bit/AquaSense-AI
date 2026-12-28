@@ -96,46 +96,7 @@ def send_telegram_photo(photo, caption: str, chat_id: Optional[str] = None, conf
         logger.exception("Exception sending Telegram photo alert: %s", str(e))
         return False
 
-def send_telegram_photo_stream(photo_url: str, caption: str, chat_id: Optional[str] = None, config: type = Config) -> bool:
-    """
-    Downloads the photo from photo_url and uploads it to Telegram as a multipart file stream.
-    """
-    token = getattr(config, "TELEGRAM_BOT_TOKEN", None) or Config.TELEGRAM_BOT_TOKEN
-    target_chat_id = chat_id or getattr(config, "TELEGRAM_ALLOWED_CHAT_ID", None) or Config.TELEGRAM_ALLOWED_CHAT_ID
-
-    if not token or token == "YOUR_TELEGRAM_BOT_TOKEN" or not target_chat_id or target_chat_id == "YOUR_TELEGRAM_ALLOWED_CHAT_ID":
-        logger.warning("Telegram photo stream alert skipped: Token or chat ID not configured.")
-        return False
-
-    try:
-        # Download the image content
-        img_resp = requests.get(photo_url, timeout=15)
-        if img_resp.status_code != 200:
-            logger.error("Failed to download alarm image from %s: HTTP %d", photo_url, img_resp.status_code)
-            return False
-
-        url = f"https://api.telegram.org/bot{token}/sendPhoto"
-        files = {
-            "photo": ("alarm_snapshot.jpg", img_resp.content, "image/jpeg")
-        }
-        data = {
-            "chat_id": target_chat_id,
-            "caption": caption,
-            "parse_mode": "Markdown"
-        }
-        
-        response = requests.post(url, data=data, files=files, timeout=20)
-        if response.status_code == 200:
-            logger.info("Telegram photo stream alert sent successfully to chat_id '%s'", target_chat_id)
-            return True
-        else:
-            logger.error("Failed to send Telegram photo stream. Status: %d, Response: %s", response.status_code, response.text)
-            return False
-    except Exception as e:
-        logger.exception("Exception in send_telegram_photo_stream: %s", str(e))
-        return False
-
-def send_telegram_notification(text: str, chat_id: Optional[str] = None, config: type = Config) -> bool:
+def send_telegram_notification(text: str, chat_id: Optional[str] = None, config: type = Config, parse_mode: str = "HTML") -> bool:
     """
     Sends a text message notification via Telegram Bot API to TELEGRAM_ALLOWED_CHAT_ID.
     """
@@ -150,7 +111,7 @@ def send_telegram_notification(text: str, chat_id: Optional[str] = None, config:
     payload = {
         "chat_id": target_chat_id,
         "text": text,
-        "parse_mode": "HTML"
+        "parse_mode": parse_mode
     }
 
     try:
@@ -168,6 +129,9 @@ def send_telegram_notification(text: str, chat_id: Optional[str] = None, config:
 class TelegramBotProxy:
     def __init__(self, poller):
         self.poller = poller
+
+    def send_message(self, chat_id: str, text: str, parse_mode: str = "HTML") -> bool:
+        return send_telegram_notification(text, chat_id=chat_id, config=self.poller.config, parse_mode=parse_mode)
 
     def send_photo(self, chat_id: str, photo, caption: str, parse_mode: str = "Markdown") -> bool:
         import io
@@ -292,7 +256,7 @@ class TelegramBotPoller:
             send_telegram_notification(reply, chat_id=sender_chat_id, config=self.config)
 
         elif base_command == "/status":
-            from app.supabase_service import get_backend_service_client
+            from app.supabase_service import SYSTEM_STATE_UUID, get_backend_service_client
             from app.imou_poller import imou_poller
 
             is_paused = app_lifecycle.is_paused
@@ -303,7 +267,7 @@ class TelegramBotPoller:
             try:
                 client = get_backend_service_client()
                 # Query system_state using UUID
-                state_res = client.table("system_state").select("is_paused").eq("id", "00000000-0000-0000-0000-000000000001").execute()
+                state_res = client.table("system_state").select("is_paused").eq("id", SYSTEM_STATE_UUID).execute()
                 if state_res.data:
                     is_paused = state_res.data[0].get("is_paused", is_paused)
                     # Sync local app_lifecycle state with the database
