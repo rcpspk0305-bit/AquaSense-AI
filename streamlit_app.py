@@ -3,15 +3,7 @@ import os
 import pandas as pd
 import streamlit as st
 import plotly.express as px
-from supabase import create_client, Client
-
-# Monkeypatch st.metric to support key tag tracking (which allows unique layout tree identification) 
-# and safely strip it before invoking Streamlit's native st.metric to avoid a TypeError.
-_original_metric = st.metric
-def _patched_metric(*args, **kwargs):
-    kwargs.pop("key", None)
-    return _original_metric(*args, **kwargs)
-st.metric = _patched_metric
+from supabase import Client
 
 # Isolate absolute directory runtime path logic
 current_dir = os.path.abspath(os.path.dirname(__file__))
@@ -30,10 +22,8 @@ import app.telegram_service
 @st.cache_resource
 def launch_persistent_production_daemons():
     if app.imou_poller.imou_poller is not None:
-        app.imou_poller.imou_poller.daemon = True
         app.imou_poller.imou_poller.start()
     if app.telegram_service.telegram_bot_poller is not None:
-        app.telegram_service.telegram_bot_poller.daemon = True
         app.telegram_service.telegram_bot_poller.start()
     return True
 
@@ -43,24 +33,7 @@ launch_persistent_production_daemons()
 def format_to_ist_str(val) -> str:
     if pd.isna(val):
         return "Never"
-    try:
-        from datetime import datetime, timezone, timedelta
-        try:
-            from zoneinfo import ZoneInfo
-            tz = ZoneInfo("Asia/Kolkata")
-        except Exception:
-            tz = timezone(timedelta(hours=5, minutes=30))
-
-        if isinstance(val, str):
-            val_clean = val.replace("Z", "+00:00")
-            dt = datetime.fromisoformat(val_clean)
-        else:
-            dt = pd.to_datetime(val).to_pydatetime()
-            
-        dt_ist = dt.astimezone(tz)
-        return dt_ist.strftime("%Y-%m-%d %H:%M:%S IST")
-    except Exception:
-        return str(val)
+    return app.telegram_service.format_to_ist(val)
 
 st.set_page_config(
     page_title="Imou-Exotel Security Dashboard",
@@ -76,7 +49,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-SYSTEM_STATE_UUID = "00000000-0000-0000-0000-000000000001"
+SYSTEM_STATE_UUID = app.supabase_service.SYSTEM_STATE_UUID
 
 def get_config(key: str, default: str = "") -> str:
     val = getattr(app.config.Config, key.upper(), None)
@@ -108,10 +81,11 @@ if "session_token" not in st.session_state:
     st.session_state["session_token"] = None
 
 def handle_logout():
-    try:
-        auth_supabase.auth.sign_out()
-    except Exception:
-        pass
+    if auth_supabase is not None:
+        try:
+            auth_supabase.auth.sign_out()
+        except Exception:
+            pass
     st.session_state["user"] = None
     st.session_state["session_token"] = None
     st.rerun()
@@ -128,7 +102,9 @@ if st.session_state["user"] is None:
             submit = st.form_submit_button("Authenticate Access")
             
             if submit:
-                if not email or not password:
+                if auth_supabase is None:
+                    st.error("Authentication service is unavailable. Check Supabase Anon Key configuration.")
+                elif not email or not password:
                     st.error("Please provide both email and password credentials.")
                 else:
                     with st.spinner("Verifying credentials..."):
@@ -142,13 +118,8 @@ if st.session_state["user"] is None:
                                 st.session_state["session_token"] = auth_response.session.access_token
                                 
                                 # FRONTEND HEARTBEAT: immediately update system_state table
-                                from datetime import datetime, timezone
-                                try:
-                                    supabase.table("system_state").update({
-                                        "updated_at": datetime.now(timezone.utc).isoformat()
-                                    }).eq("id", SYSTEM_STATE_UUID).execute()
-                                except Exception as db_err:
-                                    st.warning(f"⚠️ Failed to update session heartbeat: {str(db_err)}")
+                                if not app.supabase_service.update_session_heartbeat(client=supabase):
+                                    st.warning("⚠️ Failed to update session heartbeat.")
                                 
                                 st.rerun()
                             else:
@@ -171,13 +142,7 @@ st.sidebar.button("🔐 Terminate Session (Sign Out)", on_click=handle_logout, u
 # FRONTEND HEARTBEAT: Periodically refresh active session heartbeat while dashboard is open
 @st.fragment(run_every=15)
 def run_session_heartbeat():
-    from datetime import datetime, timezone
-    try:
-        supabase.table("system_state").update({
-            "updated_at": datetime.now(timezone.utc).isoformat()
-        }).eq("id", SYSTEM_STATE_UUID).execute()
-    except Exception:
-        pass
+    app.supabase_service.update_session_heartbeat(client=supabase)
 
 run_session_heartbeat()
 
@@ -223,15 +188,15 @@ with right_col:
     total_alerts = len(logs_data)
     m_col1, m_col2 = st.columns(2)
     with m_col1:
-        st.metric("Monitoring State", "PAUSED" if db_paused else "ACTIVE", key="metric_monitoring_state")
+        st.metric("Monitoring State", "PAUSED" if db_paused else "ACTIVE")
     with m_col2:
-        st.metric("Recorded Alert Records (Last 100)", total_alerts, key="metric_alert_records")
+        st.metric("Recorded Alert Records (Last 100)", total_alerts)
 
     if logs_data:
         df = pd.DataFrame(logs_data)
         triggered_at_dt = pd.to_datetime(df["triggered_at"])
         if triggered_at_dt.dt.tz is None:
-            triggered_at_dt = triggered_at_dt.dt.localize("UTC")
+            triggered_at_dt = triggered_at_dt.dt.tz_localize("UTC")
             
         try:
             from zoneinfo import ZoneInfo
