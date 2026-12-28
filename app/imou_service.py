@@ -50,9 +50,105 @@ class ImouService:
         raw_str = f"time:{system_time},nonce:{nonce},appSecret:{clean_secret}"
         return hashlib.md5(raw_str.encode("utf-8")).hexdigest().lower()
 
+    def _build_rpc_payload(self, params: Dict[str, Any], ver: str = "1.1") -> Dict[str, Any]:
+        """Constructs a signed Imou OpenAPI JSON-RPC request envelope."""
+        system_time = int(time.time())
+        nonce = str(uuid.uuid4()).replace("-", "")
+        app_id = str(self.config.IMOU_APP_ID).strip()
+        sign = self._generate_signature(system_time, nonce, self.config.IMOU_APP_SECRET)
+        return {
+            "system": {
+                "ver": ver,
+                "sign": sign,
+                "appId": app_id,
+                "time": system_time,
+                "nonce": nonce,
+            },
+            "params": params,
+            "id": str(uuid.uuid4()).replace("-", ""),
+        }
+
+    @staticmethod
+    def _is_invalid_token_response(response, data: Dict[str, Any]) -> Tuple[bool, str]:
+        """Checks whether an Imou API response indicates an expired or invalid token."""
+        result = data.get("result") or {}
+        err_code = str(result.get("code") or data.get("code") or "").strip()
+        err_msg = str(result.get("msg") or data.get("desc") or data.get("msg") or "").strip()
+        resp_text_lower = str(getattr(response, "text", "") or "").lower()
+        err_msg_lower = err_msg.lower()
+
+        is_invalid = (
+            err_code in ("INVALID_TOKEN", "10001")
+            or "inactive_session" in err_msg_lower
+            or "inactive_session" in resp_text_lower
+            or "invalid_token" in err_msg_lower
+            or "invalid_token" in resp_text_lower
+        )
+        return is_invalid, err_code
+
+    def _post_rpc_with_token_retry(
+        self,
+        endpoint: str,
+        build_params,
+        access_token: Optional[str] = None,
+        timeout: int = 10,
+        retry_on_invalid: bool = True,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Posts a signed Imou RPC request and retries once with a refreshed token if expired."""
+        if not access_token:
+            token, err = self.get_access_token()
+            if err or not token:
+                return None, f"Could not obtain access token: {err}"
+            access_token = token
+
+        url = f"{self.config.IMOU_API_BASE_URL.rstrip('/')}/{endpoint.lstrip('/')}"
+        payload = self._build_rpc_payload(build_params(access_token), ver="1.1")
+
+        def op():
+            return requests.post(url, json=payload, timeout=timeout)
+
+        response = _execute_with_retry(op)
+
+        data: Dict[str, Any] = {}
+        try:
+            data = response.json()
+        except Exception:
+            pass
+
+        is_invalid, err_code = self._is_invalid_token_response(response, data)
+        if is_invalid and retry_on_invalid:
+            logger.warning(
+                "Imou session inactive/expired ('inactive_session' / 'INVALID_TOKEN' / code: %s). "
+                "Clearing cached token and invoking root token acquisition to retry...",
+                err_code,
+            )
+            self._cached_token = None
+            self._token_expires_at = 0
+
+            new_token, token_err = self.get_access_token(force_refresh=True)
+            if token_err or not new_token:
+                logger.error("Auto-refresh retry failed because new token could not be obtained: %s", token_err)
+                return None, f"Token auto-refresh failed: {token_err}"
+
+            logger.info("Retrying Imou %s with refreshed token.", endpoint)
+            return self._post_rpc_with_token_retry(
+                endpoint,
+                build_params,
+                access_token=new_token,
+                timeout=timeout,
+                retry_on_invalid=False,
+            )
+
+        if response.status_code != 200:
+            err_msg = f"HTTP Error {response.status_code}: {response.text}"
+            logger.error("Failed Imou %s request: %s", endpoint, err_msg)
+            return None, err_msg
+
+        return data, None
+
     def get_access_token(self, force_refresh: bool = False) -> Tuple[Optional[str], Optional[str]]:
         """
-        Fetches an open API accessToken from https://openapi.easy4ip.com/openapi/accessToken.
+        Fetches an open API accessToken from https://openapi-sg.easy4ip.com/openapi/accessToken.
         Uses cached token if valid and not expired.
 
         :return: Tuple of (accessToken, error_message)
@@ -64,26 +160,7 @@ class ImouService:
             return self._cached_token, None
 
         url = "https://openapi-sg.easy4ip.com/openapi/accessToken"
-        current_time = int(now)
-        random_nonce = str(uuid.uuid4()).replace("-", "")
-        app_secret = str(self.config.IMOU_APP_SECRET).strip()
-        app_id = str(self.config.IMOU_APP_ID).strip()
-        random_uuid_str = str(uuid.uuid4()).replace("-", "")
-
-        sign_string = f"time:{current_time},nonce:{random_nonce},appSecret:{app_secret}"
-        computed_sign = hashlib.md5(sign_string.encode('utf-8')).hexdigest().lower()
-
-        payload = {
-            "system": {
-                "ver": "1.0",
-                "appId": app_id,
-                "sign": computed_sign,
-                "time": int(current_time),
-                "nonce": random_nonce
-            },
-            "id": random_uuid_str,
-            "params": {}
-        }
+        payload = self._build_rpc_payload(params={}, ver="1.0")
 
         logger.info("Fetching new Imou access token from %s", url)
         try:
@@ -99,7 +176,7 @@ class ImouService:
             # Parse result data according to Imou OpenAPI standard JSON-RPC format
             result = data.get("result", {})
             result_data = result.get("data", {})
-            
+
             access_token = (
                 result_data.get("accessToken") or
                 result.get("accessToken") or
@@ -125,9 +202,9 @@ class ImouService:
             return None, err_msg
 
     def get_device_online_status(
-        self, 
-        device_id: str, 
-        access_token: Optional[str] = None, 
+        self,
+        device_id: str,
+        access_token: Optional[str] = None,
         retry_on_invalid: bool = True
     ) -> Tuple[Optional[bool], Optional[str]]:
         """
@@ -139,83 +216,19 @@ class ImouService:
         :return: Tuple of (is_online: bool | None, error_message: str | None)
                  is_online is True if camera is online, False if offline, None if request failed.
         """
-        if not access_token:
-            token, err = self.get_access_token()
-            if err or not token:
-                return None, f"Could not obtain access token: {err}"
-            access_token = token
-
-        url = f"{self.config.IMOU_API_BASE_URL.rstrip('/')}/deviceOnline"
-        system_time = int(time.time())
-        nonce = str(uuid.uuid4()).replace("-", "")
-        sign = self._generate_signature(system_time, nonce, self.config.IMOU_APP_SECRET)
-
-        payload = {
-            "system": {
-                "ver": "1.1",
-                "sign": sign,
-                "appId": self.config.IMOU_APP_ID,
-                "time": system_time,
-                "nonce": nonce
-            },
-            "params": {
-                "token": access_token,
-                "accessToken": access_token,
-                "deviceId": device_id
-            },
-            "id": str(uuid.uuid4()).replace("-", "")
-        }
-
         logger.info("Querying Imou device online status for device '%s'", device_id)
         try:
-            def op():
-                return requests.post(url, json=payload, timeout=10)
-            response = _execute_with_retry(op)
-            
-            # Retrieve JSON structure to check for interceptable errors
-            data = {}
-            try:
-                data = response.json()
-            except Exception:
-                pass
+            data, err = self._post_rpc_with_token_retry(
+                "deviceOnline",
+                lambda tok: {"token": tok, "accessToken": tok, "deviceId": device_id},
+                access_token=access_token,
+                timeout=10,
+                retry_on_invalid=retry_on_invalid,
+            )
+            if err or data is None:
+                return None, err
 
             result = data.get("result") or {}
-            err_code = str(result.get("code") or data.get("code") or "").strip()
-            err_msg = str(result.get("msg") or data.get("desc") or data.get("msg") or "").strip()
-            
-            is_invalid = (
-                err_code == "INVALID_TOKEN" or
-                "inactive_session" in err_msg.lower() or
-                "inactive_session" in response.text.lower() or
-                "invalid_token" in err_msg.lower() or
-                "invalid_token" in response.text.lower() or
-                err_code == "10001"
-            )
-
-            if is_invalid and retry_on_invalid:
-                logger.warning(
-                    "Imou session inactive/expired ('inactive_session' / 'INVALID_TOKEN' / code: %s). "
-                    "Clearing cached token and invoking root token acquisition to retry...",
-                    err_code
-                )
-                self._cached_token = None
-                self._token_expires_at = 0
-                
-                # Force-generate a brand-new accessToken using root appId and appSecret
-                new_token, token_err = self.get_access_token(force_refresh=True)
-                if token_err or not new_token:
-                    logger.error("Auto-refresh retry failed because new token could not be obtained: %s", token_err)
-                    return None, f"Token auto-refresh failed: {token_err}"
-                
-                # Automatically re-try the status check execution immediately with the new token
-                logger.info("Retrying Imou device online status with refreshed token.")
-                return self.get_device_online_status(device_id, access_token=new_token, retry_on_invalid=False)
-
-            if response.status_code != 200:
-                err_msg = f"HTTP Error {response.status_code}: {response.text}"
-                logger.error("Failed to query device online status: %s", err_msg)
-                return None, err_msg
-
             result_data = result.get("data", {})
 
             # Check online status in response (can be onLine, status, channels, etc.)
@@ -237,7 +250,7 @@ class ImouService:
 
             status_str = str(raw_status).strip().lower()
             is_online = status_str in ("1", "true", "online", "on")
-            
+
             logger.info("Device '%s' online status: %s (raw: %s)", device_id, "ONLINE" if is_online else "OFFLINE", raw_status)
             return is_online, None
 
@@ -247,9 +260,9 @@ class ImouService:
             return None, err_msg
 
     def check_camera_online_status(
-        self, 
-        device_id: str, 
-        access_token: Optional[str] = None, 
+        self,
+        device_id: str,
+        access_token: Optional[str] = None,
         retry_on_invalid: bool = True
     ) -> Tuple[Optional[bool], Optional[str]]:
         """
@@ -263,45 +276,23 @@ class ImouService:
         Takes a live snapshot of the camera via setDeviceSnapEnhanced.
         Returns Tuple of (snapshot_url: str | None, error_message: str | None).
         """
-        if not access_token:
-            token, err = self.get_access_token()
-            if err or not token:
-                return None, f"Could not obtain access token: {err}"
-            access_token = token
-
-        url = f"{self.config.IMOU_API_BASE_URL.rstrip('/')}/setDeviceSnapEnhanced"
-        system_time = int(time.time())
-        nonce = str(uuid.uuid4()).replace("-", "")
-        sign = self._generate_signature(system_time, nonce, self.config.IMOU_APP_SECRET)
-
-        payload = {
-            "system": {
-                "ver": "1.1",
-                "sign": sign,
-                "appId": self.config.IMOU_APP_ID,
-                "time": system_time,
-                "nonce": nonce
-            },
-            "params": {
-                "token": access_token,
-                "accessToken": access_token,
-                "deviceId": device_id,
-                "channelId": str(channel_id)
-            },
-            "id": str(uuid.uuid4()).replace("-", "")
-        }
-
         logger.info("Triggering setDeviceSnapEnhanced for device '%s' channel '%s'", device_id, channel_id)
         try:
-            def op():
-                return requests.post(url, json=payload, timeout=15)
-            response = _execute_with_retry(op)
-            if response.status_code != 200:
-                err_msg = f"HTTP Error {response.status_code}: {response.text}"
-                logger.error("Failed to setDeviceSnapEnhanced: %s", err_msg)
-                return None, err_msg
+            data, err = self._post_rpc_with_token_retry(
+                "setDeviceSnapEnhanced",
+                lambda tok: {
+                    "token": tok,
+                    "accessToken": tok,
+                    "deviceId": device_id,
+                    "channelId": str(channel_id),
+                },
+                access_token=access_token,
+                timeout=15,
+                retry_on_invalid=True,
+            )
+            if err or data is None:
+                return None, err
 
-            data = response.json()
             result = data.get("result", {})
             result_data = result.get("data", {})
 

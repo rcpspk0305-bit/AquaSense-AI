@@ -1,7 +1,12 @@
-import time
+import datetime
+import inspect
+import io
 import logging
 import threading
-from typing import Optional, Callable
+import time
+import uuid
+from typing import Callable, Optional, Tuple
+import requests
 from app.config import Config
 from app.imou_service import imou_service, ImouService
 from app.exotel_service import trigger_exotel_call
@@ -40,13 +45,38 @@ class ImouPoller:
         self.offline_alerts_sent = 0
         self.last_offline_alert_time = 0.0
         self.last_processed_alarm_id = None
-        import datetime
         self.last_alarm_check_time = datetime.datetime.now(datetime.timezone.utc).isoformat()
         
         # Aerator state tracking parameters
         self.aerator_state = "WORKING"
         self.aerator_alerts_sent = 0
         self.last_aerator_alert_time = 0.0
+
+    def _invoke_call_handler(self, is_recovery: bool = False):
+        """Invokes the configured call handler, passing Exotel kwargs when supported."""
+        try:
+            sig = inspect.signature(self.call_handler)
+            has_kwargs = "ignore_lockout" in sig.parameters
+        except Exception:
+            has_kwargs = False
+
+        if has_kwargs or self.call_handler == trigger_exotel_call:
+            return self.call_handler(self.device_id, ignore_lockout=True, is_recovery=is_recovery)
+
+        result = self.call_handler(self.device_id)
+        from app.telegram_service import send_telegram_notification
+        if is_recovery:
+            msg = (
+                f"✅ <b>CAMERA RECOVERY ALERT!</b>\n"
+                f"Camera <code>{self.device_id}</code> is back ONLINE!"
+            )
+        else:
+            msg = (
+                f"🚨 <b>CAMERA OFFLINE ALERT!</b>\n"
+                f"Camera <code>{self.device_id}</code> dropped offline!"
+            )
+        send_telegram_notification(msg, config=self.config)
+        return result
 
     def is_session_active(self) -> bool:
         """
@@ -154,37 +184,13 @@ class ImouPoller:
             logger.error("Active poll failed: Could not query device online status for '%s'. Error: %s", self.device_id, err)
             return {"status": "error", "error": f"Status query error: {err}"}
 
-        # Check for human detection alarms via getAlarmMessageList
-        try:
-            self.check_human_alarms()
-        except Exception as ex_err:
-            logger.exception("Error checking human detection alarms: %s", str(ex_err))
-
         # Step 3: Trigger action based on status
         if is_online:
             if self.last_known_state == "OFFLINE":
                 logger.warning("Recovery detected: Device '%s' transitioned from OFFLINE back to ONLINE. Executing recovery alerts.", self.device_id)
                 call_result = None
-                
-                # Check if handler supports ignore_lockout / is_recovery (like mock vs real)
-                import inspect
                 try:
-                    sig = inspect.signature(self.call_handler)
-                    has_kwargs = 'ignore_lockout' in sig.parameters
-                except Exception:
-                    has_kwargs = False
-                
-                try:
-                    if has_kwargs or self.call_handler == trigger_exotel_call:
-                        call_result = self.call_handler(self.device_id, ignore_lockout=True, is_recovery=True)
-                    else:
-                        call_result = self.call_handler(self.device_id)
-                        from app.telegram_service import send_telegram_notification
-                        send_telegram_notification(
-                            f"✅ <b>CAMERA RECOVERY ALERT!</b>\n"
-                            f"Camera <code>{self.device_id}</code> is back ONLINE!",
-                            config=self.config
-                        )
+                    call_result = self._invoke_call_handler(is_recovery=True)
                 except Exception as ex_err:
                     logger.error("Error executing recovery alert handler: %s", str(ex_err))
                 
@@ -213,27 +219,10 @@ class ImouPoller:
             call_result = None
             alert_fired = False
             
-            # Check if handler supports ignore_lockout / is_recovery (like mock vs real)
-            import inspect
-            try:
-                sig = inspect.signature(self.call_handler)
-                has_kwargs = 'ignore_lockout' in sig.parameters
-            except Exception:
-                has_kwargs = False
-            
             if self.offline_alerts_sent == 0:
                 logger.warning("Offline state detected. Instantly firing Telegram alert and Exotel call.")
                 try:
-                    if has_kwargs or self.call_handler == trigger_exotel_call:
-                        call_result = self.call_handler(self.device_id, ignore_lockout=True, is_recovery=False)
-                    else:
-                        call_result = self.call_handler(self.device_id)
-                        from app.telegram_service import send_telegram_notification
-                        send_telegram_notification(
-                            f"🚨 <b>CAMERA OFFLINE ALERT!</b>\n"
-                            f"Camera <code>{self.device_id}</code> dropped offline!",
-                            config=self.config
-                        )
+                    call_result = self._invoke_call_handler(is_recovery=False)
                 except Exception as ex_err:
                     logger.error("Error executing offline alert handler (round 1): %s", str(ex_err))
                 self.offline_alerts_sent = 1
@@ -244,16 +233,7 @@ class ImouPoller:
                 if elapsed >= 150:
                     logger.warning("Device still offline after %.1f seconds. Triggering second backup round.", elapsed)
                     try:
-                        if has_kwargs or self.call_handler == trigger_exotel_call:
-                            call_result = self.call_handler(self.device_id, ignore_lockout=True, is_recovery=False)
-                        else:
-                            call_result = self.call_handler(self.device_id)
-                            from app.telegram_service import send_telegram_notification
-                            send_telegram_notification(
-                                f"🚨 <b>CAMERA OFFLINE ALERT!</b>\n"
-                                f"Camera <code>{self.device_id}</code> dropped offline!",
-                                config=self.config
-                            )
+                        call_result = self._invoke_call_handler(is_recovery=False)
                     except Exception as ex_err:
                         logger.error("Error executing offline alert handler (round 2): %s", str(ex_err))
                     self.offline_alerts_sent = 2
@@ -283,14 +263,12 @@ class ImouPoller:
 
         # Generate system header parameters
         system_time = int(time.time())
-        import random, string, uuid, requests
         nonce = str(uuid.uuid4()).replace("-", "")
         sign = self.imou_service._generate_signature(system_time, nonce, self.config.IMOU_APP_SECRET)
 
         # Generate begin/end time in 'yyyy-MM-dd HH:mm:ss' format
-        import datetime
         now_dt = datetime.datetime.now(datetime.timezone.utc)
-        begin_dt = now_dt - datetime.timedelta(hours=2) # poll recent 2 hours
+        begin_dt = now_dt - datetime.timedelta(hours=2)  # poll recent 2 hours
         begin_time = begin_dt.strftime("%Y-%m-%d %H:%M:%S")
         end_time = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -340,36 +318,34 @@ class ImouPoller:
             if not alarm_list:
                 return None
 
-            latest_alarm = alarm_list[0]
-            if not isinstance(latest_alarm, dict):
-                return None
+            from app.telegram_service import telegram_bot_poller
+            for alarm in alarm_list:
+                if not isinstance(alarm, dict):
+                    continue
 
-            event_desc = str(latest_alarm.get("name") or latest_alarm.get("type") or latest_alarm.get("eventType") or "").lower()
-            alarm_id = latest_alarm.get("alarmId") or latest_alarm.get("msgId")
+                alarm_id = alarm.get("alarmId") or alarm.get("msgId")
+                if alarm_id and alarm_id == self.last_processed_alarm_id:
+                    break
 
-            # Check if event contains human identifiers
-            if "human" in event_desc or "person" in event_desc or "people" in event_desc:
-                if alarm_id and alarm_id != self.last_processed_alarm_id:
-                    pic_url = latest_alarm.get("picUrl") or latest_alarm.get("picurl") or latest_alarm.get("pic_url")
-                    timestamp = latest_alarm.get("time") or latest_alarm.get("timestamp")
-                    
-                    if pic_url:
-                        import io, requests
-                        from app.telegram_service import telegram_bot_poller
-                        
+                event_desc = str(alarm.get("name") or alarm.get("type") or alarm.get("eventType") or "").lower()
+                if "human" in event_desc or "person" in event_desc or "people" in event_desc:
+                    pic_url = alarm.get("picUrl") or alarm.get("picurl") or alarm.get("pic_url")
+                    timestamp = alarm.get("time") or alarm.get("timestamp")
+                    if alarm_id and pic_url:
                         img_resp = requests.get(pic_url, timeout=15)
                         if img_resp.status_code == 200:
                             bio = io.BytesIO(img_resp.content)
-                            bio.name = 'alarm.jpg'
-                            
+                            bio.name = "alarm.jpg"
+
                             chat_id = getattr(self.config, "TELEGRAM_ALLOWED_CHAT_ID", None)
                             caption = f"⚠️ *Security Alert: Human Detected!*\nDevice: `{self.device_id}`\nTime: `{timestamp}`"
-                            
+
                             sent = telegram_bot_poller.bot.send_photo(chat_id, bio, caption)
                             if sent:
                                 self.last_processed_alarm_id = alarm_id
                                 logger.info("Human detection alert sent successfully. last_processed_alarm_id updated to %s", alarm_id)
                                 return alarm_id
+                    break
             return None
         except Exception as e:
             logger.exception("Exception in check_for_human_alarms: %s", str(e))
@@ -402,7 +378,6 @@ class ImouPoller:
             logger.error("Aerator check failed: Second snapshot error: %s", err2)
             return None, "UNKNOWN", None
 
-        import requests
         try:
             resp1 = requests.get(snap1_url, timeout=15)
             resp2 = requests.get(snap2_url, timeout=15)
@@ -411,11 +386,10 @@ class ImouPoller:
                 return None, "UNKNOWN", None
 
             from app.aerator_analyzer import analyze_motion
-            roi_str = getattr(self.config, "AERATOR_ROI", None)
+            roi_str = str(getattr(self.config, "AERATOR_ROI", "") or "").strip()
             roi = tuple(map(int, roi_str.split(","))) if roi_str else None
             threshold = float(getattr(self.config, "AERATOR_MOTION_THRESHOLD", 1.5))
 
-            from typing import Tuple, Optional
             mean_mag, state = analyze_motion(resp1.content, resp2.content, roi=roi, threshold=threshold)
             return mean_mag, state, resp2.content
         except Exception as e:
